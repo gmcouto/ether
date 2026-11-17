@@ -32,6 +32,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/subtext"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/langfeat"
 )
 
 // SubtitleCatalog is optionally implemented by Deps.Subtitles: the sidecars
@@ -578,6 +579,18 @@ func (s *Server) handleSubtitleSearch(w http.ResponseWriter, r *http.Request) {
 // handleSubtitlePick is PUT /library/metadata/{key}/subtitles?key=: download
 // a search result, add it to the title as an external subtitle stream and
 // select it for the viewer.
+//
+// subtitlePickBudget bounds provider sidecar downloads. The work runs
+// detached from the client's PUT (which answers 200 first), so a longer
+// deadline blocks nothing. Language-feature offers — speech-to-text and
+// subtitle translation — get subtitleLanguageBudget instead: a whole feature
+// is transcribed in 10-minute chunks and can take tens of minutes on a CPU
+// STT backend, and translation walks every cue in batches.
+const (
+	subtitlePickBudget     = 2 * time.Minute
+	subtitleLanguageBudget = 90 * time.Minute
+)
+
 func (s *Server) handleSubtitlePick(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	pr := FromContext(ctx)
@@ -657,9 +670,14 @@ func (s *Server) handleSubtitlePick(w http.ResponseWriter, r *http.Request) {
 		ctx := context.WithoutCancel(ctx)
 		var cancel context.CancelFunc
 		if background {
+			// The shared background worker owns this download's lifetime.
 			ctx, cancel = context.WithCancel(ctx)
 		} else {
-			ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
+			budget := subtitlePickBudget
+			if langfeat.IsReserved(providerID) {
+				budget = subtitleLanguageBudget
+			}
+			ctx, cancel = context.WithTimeout(ctx, budget)
 		}
 		stop := context.AfterFunc(s.ctx, cancel)
 		defer stop()
